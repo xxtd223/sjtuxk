@@ -94,7 +94,18 @@ function writeState(patch) {
   let cur = {};
   try { cur = JSON.parse(fs.readFileSync(STATE_FILE, "utf8")); } catch {}
   const next = { ...cur, ...patch, updatedAt: Date.now() };
-  try { fs.writeFileSync(STATE_FILE, JSON.stringify(next, null, 2), "utf8"); } catch {}
+  const body = JSON.stringify(next, null, 2);
+  const tmp = STATE_FILE + `.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, body, "utf8");
+    try { fs.renameSync(tmp, STATE_FILE); }
+    catch {
+      fs.writeFileSync(STATE_FILE, body, "utf8");
+      try { fs.unlinkSync(tmp); } catch {}
+    }
+  } catch {
+    try { fs.writeFileSync(STATE_FILE, body, "utf8"); } catch {}
+  }
   return next;
 }
 
@@ -439,16 +450,77 @@ class Runner {
   async handleInfo(ctx, t, cfg, info) {
     const a = analyze(t, info.rows, info.enrolled);
     ctx.lastAnalysis = a;
-    writeState({
-      ["target:" + t.bjmc]: {
-        at: Date.now(),
+
+    const bestBjdm = a.best ? a.best.bjdm : null;
+    const pickBrief = (c) => c ? {
+      bjmc: c.bjmc, bjdm: c.bjdm, kcmc: c.kcmc, teacher: c.teacher, time: c.time, campus: c.campus,
+      dqrs: Number.isFinite(c.dqrs) ? c.dqrs : null, kxrs: Number.isFinite(c.kxrs) ? c.kxrs : null,
+      vacancy: c.vacancy, conflict: c.conflict, tier: c.tier,
+    } : null;
+    const classes = [...a.matched]
+      .sort((x, y) =>
+        Number(y.enrolled) - Number(x.enrolled) ||
+        Number(y.campusOk) - Number(x.campusOk) ||
+        Number(x.conflict) - Number(y.conflict) ||
+        x.tier - y.tier ||
+        Number(y.vacancy) - Number(x.vacancy) ||
+        x.teacherIndex - y.teacherIndex ||
+        x.timeIndex - y.timeIndex ||
+        String(x.bjdm).localeCompare(String(y.bjdm))
+      )
+      .map((c) => ({
+        bjmc: c.bjmc,
+        bjdm: c.bjdm,
+        kcmc: c.kcmc,
+        teacher: c.teacher,
+        campus: c.campus,
+        time: c.time,
+        dqrs: Number.isFinite(c.dqrs) ? c.dqrs : null,
+        kxrs: Number.isFinite(c.kxrs) ? c.kxrs : null,
+        vacancy: c.vacancy,
+        campusOk: c.campusOk,
+        conflict: c.conflict,
+        teacherOk: c.teacherOk,
+        timeOk: c.timeOk,
+        tier: c.tier,
+        enrolled: c.enrolled,
+        isBest: bestBjdm !== null && c.bjdm === bestBjdm,
+      }));
+
+    const candText = `候选${a.matched.length} 校区内${a.onCampus.length} 不冲突${a.selectable.length} 符合条件${a.pool.length} 有空位${a.ranked.filter((c) => c.vacancy).length}`;
+    const bestText = a.best ? describe(a.best) : (a.matched.length ? "无符合条件班级" : "该课程代码下没有班级");
+    const waitText = a.firstPriority && (!a.best || a.best.bjdm !== a.firstPriority.bjdm) ? ` 首选=${describe(a.firstPriority)}` : "";
+    const summaryText = a.enrolled ? `已选上：${describe(a.enrolled)}` : `${candText} 最优=${bestText}${waitText}`;
+    ctx.summary = summaryText;
+
+    const now = Date.now();
+    const sig = `${info.total}|${a.enrolled ? a.enrolled.bjdm : ""}|${a.reason || ""}|${classes.map((c) => `${c.bjdm}:${c.dqrs}/${c.kxrs}:${c.conflict ? 1 : 0}:${c.isBest ? 1 : 0}`).join(",")}`;
+    const shouldWrite = !CRAZY || DRY || !!a.enrolled || !!(a.best && a.best.vacancy) || ctx.lastStateSig !== sig || (now - (ctx.lastStateAt || 0) >= 800);
+    if (shouldWrite) {
+      ctx.lastStateSig = sig;
+      ctx.lastStateAt = now;
+      const targetState = {
+        at: now,
         total: info.total,
         matched: a.matched.length,
+        onCampus: a.onCampus.length,
+        selectable: a.selectable.length,
         qualified: a.pool.length,
         vacant: a.ranked.filter((c) => c.vacancy).length,
-        best: a.best ? { bjmc: a.best.bjmc, teacher: a.best.teacher, time: a.best.time, campus: a.best.campus, dqrs: a.best.dqrs, kxrs: a.best.kxrs, vacancy: a.best.vacancy } : null,
-      },
-    });
+        reason: a.reason,
+        summary: summaryText,
+        stats: { checks: ctx.stats.checks, errors: ctx.stats.errors, submits: ctx.stats.submits },
+        enrolled: pickBrief(a.enrolled),
+        best: pickBrief(a.best),
+        firstPriority: pickBrief(a.firstPriority),
+        classes,
+      };
+      ctx.lastTargetState = targetState;
+      writeState({
+        transport: this.transport,
+        ["target:" + t.bjmc]: targetState,
+      });
+    }
 
     if (a.enrolled) {
       this.logThrottled(t.bjmc, `已选上：${describe(a.enrolled)}`, { force: true });
@@ -459,10 +531,6 @@ class Runner {
       return "enrolled";
     }
 
-    const candText = `候选${a.matched.length} 校区内${a.onCampus.length} 不冲突${a.selectable.length} 符合条件${a.pool.length} 有空位${a.ranked.filter((c) => c.vacancy).length}`;
-    const bestText = a.best ? describe(a.best) : (a.matched.length ? "无符合条件班级" : "该课程代码下没有班级");
-    const waitText = a.firstPriority && (!a.best || a.best.bjdm !== a.firstPriority.bjdm) ? ` 首选=${describe(a.firstPriority)}` : "";
-    ctx.summary = `${candText} 最优=${bestText}${waitText}`;
     this.logThrottled(t.bjmc, ctx.summary, { every: Number(cfg.logEveryMs) || 120_000, rounds: ctx.stats.checks });
 
     if (!a.best) {
@@ -515,6 +583,21 @@ class Runner {
         ctx.result = { target: t, reason: "enrolled", chosen: cand };
         ctx.done = true;
         this.states.set(t.bjmc, "enrolled");
+        writeState({
+          ["target:" + t.bjmc]: {
+            ...(ctx.lastTargetState || {}),
+            at: Date.now(),
+            summary: `已选上：${describe(cand)}`,
+            stats: { checks: ctx.stats.checks, errors: ctx.stats.errors, submits: ctx.stats.submits },
+            enrolled: {
+              bjmc: cand.bjmc, bjdm: cand.bjdm, kcmc: cand.kcmc, teacher: cand.teacher,
+              time: cand.time, campus: cand.campus,
+              dqrs: Number.isFinite(cand.dqrs) ? cand.dqrs : null,
+              kxrs: Number.isFinite(cand.kxrs) ? cand.kxrs : null,
+              vacancy: cand.vacancy, conflict: cand.conflict, tier: cand.tier,
+            },
+          },
+        });
         return;
       }
       const detail = typeof out.detail === "string" ? out.detail : JSON.stringify(out.detail || {});
@@ -675,7 +758,8 @@ class Runner {
       log(`  目标: ${t.bjmc} ${t.name || ""}${cond ? " | " + cond : ""}${t.allowFallback ? " | 允许降级" : ""}`);
     }
     writeState({
-      pid: process.pid, startedAt: Date.now(), done: false, crazy: CRAZY,
+      pid: process.pid, startedAt: Date.now(), done: false, crazy: CRAZY, dry: DRY,
+      mode: DRY ? "dry" : (CRAZY ? "crazy" : "normal"), transport: this.transport,
       targets: cfg0.targets.map((t) => t.bjmc), results: {},
     });
 
@@ -702,6 +786,7 @@ class Runner {
 
       const st = [...workers.values()].map((w) => w.state);
       writeState({
+        transport: this.transport,
         results: Object.fromEntries([...workers.entries()].map(([k, w]) => [k, w.state])),
         running: st.filter((s) => s === "running").length,
       });
@@ -732,7 +817,7 @@ process.on("SIGTERM", () => { m.stop = true; });
 
 try {
   const results = await m.run();
-  if (!DRY) writeState({ done: true, pid: null });
+  writeState({ done: true, pid: null });
   try { m.dropCdp(); } catch {}
   await sleep(120); // 给 socket 关闭留一拍，避免 Windows 上 libuv 退出断言
   process.exit(0);
