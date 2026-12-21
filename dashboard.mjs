@@ -1,7 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -11,21 +11,50 @@ const CONFIG = process.env.MONITOR_CONFIG || path.join(HERE, 'monitor.config.jso
 const STATE = process.env.MONITOR_STATE || path.join(HERE, 'monitor-state.json');
 const LOG = process.env.MONITOR_LOG || path.join(HERE, 'monitor.log');
 let child = null;
+let launchedPid = null;
 
 function jsonFile(file, fallback) { try { const text = fs.readFileSync(file, 'utf8'); return JSON.parse(text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text); } catch { return fallback; } }
 function tail(file, maxBytes = 80_000) {
   try { const fd = fs.openSync(file, 'r'); const size = fs.fstatSync(fd).size; const len = Math.min(size, maxBytes); const buf = Buffer.alloc(len); fs.readSync(fd, buf, 0, len, size-len); fs.closeSync(fd); return buf.toString('utf8').split(/\r?\n/).filter(Boolean).slice(-180); } catch { return []; }
 }
-function monitorRunning() {
-  if (child && child.exitCode === null && !child.killed) return true;
-  const lock = jsonFile(path.join(HERE, 'monitor.lock'), null);
-  const pid = Number(lock?.pid);
+const LOCK = path.join(HERE, 'monitor.lock');
+function isPidAlive(pid) {
   if (!pid) return false;
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
+function clearStaleLock() {
+  const lock = jsonFile(LOCK, null), pid = Number(lock?.pid);
+  if (fs.existsSync(LOCK) && (!pid || !isPidAlive(pid))) {
+    try { fs.unlinkSync(LOCK); } catch {}
+    return true;
+  }
+  return false;
+}
+function monitorPid() {
+  clearStaleLock();
+  const lock = jsonFile(LOCK, null), lockPid = Number(lock?.pid);
+  if (lockPid > 0) return lockPid;
+  if (child && child.exitCode === null && !child.killed) return child.pid;
+  return launchedPid > 0 ? launchedPid : null;
+}
+function monitorRunning() {
+  return isPidAlive(monitorPid());
+}
+function stopMonitorProcess(pid) {
+  return new Promise((resolve, reject) => {
+    if (process.platform === 'win32') {
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, (error, stdout, stderr) => {
+        if (error && !String(stderr || error.message).includes('not found')) return reject(error);
+        resolve();
+      });
+      return;
+    }
+    try { process.kill(pid, 'SIGINT'); resolve(); } catch (e) { if (e.code === 'ESRCH') resolve(); else reject(e); }
+  });
+}
 function status() {
   const state = jsonFile(STATE, {}), config = jsonFile(CONFIG, { courses: [] }), running = monitorRunning();
-  return { running, pid: running ? (child?.pid || state.pid) : null, state, courses: Array.isArray(config.courses) ? config.courses : [], log: tail(LOG), configPath: path.basename(CONFIG), refreshedAt: Date.now() };
+  return { running, pid: running ? monitorPid() : null, state, courses: Array.isArray(config.courses) ? config.courses : [], log: tail(LOG), configPath: path.basename(CONFIG), refreshedAt: Date.now() };
 }
 function sendJson(res, code, data) { res.writeHead(code, {'Content-Type':'application/json; charset=utf-8'}); res.end(JSON.stringify(data)); }
 function readBody(req, limit = 64_000) {
@@ -75,6 +104,13 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   if (req.method === 'GET' && req.url === '/api/status') return sendJson(res, 200, status());
   if (req.method === 'GET' && req.url === '/') { res.writeHead(200, {'Content-Type':'text/html; charset=utf-8'}); return fs.createReadStream(path.join(HERE,'dashboard.html')).pipe(res); }
+  if (req.method === 'POST' && req.url === '/api/log/clear') {
+    if (monitorRunning()) return sendJson(res, 409, { error:'监控正在运行，请先停止监控再清空日志。' });
+    try {
+      fs.writeFileSync(LOG, '', { encoding:'utf8', flag:'w' });
+      return sendJson(res, 200, { ok:true, message:'日志已清空' });
+    } catch (e) { return sendJson(res, 500, { error:`清空日志失败：${e.message}` }); }
+  }
   if (req.method === 'PUT' && req.url === '/api/config') {
     try {
       if (monitorRunning()) return sendJson(res, 409, { error:'监控正在运行。请先停止监控，再修改课程配置。' });
@@ -92,16 +128,26 @@ const server = http.createServer(async (req, res) => {
     try {
       const { mode } = await readBody(req, 1024);
       if (!['normal','crazy','dry'].includes(mode)) { res.writeHead(400); return res.end('无效模式'); }
-      if (fs.existsSync(path.join(HERE,'monitor.lock'))) { res.writeHead(409); return res.end('检测到 monitor.lock。请确认没有其他监控实例后再处理锁文件。'); }
+      clearStaleLock();
+      if (fs.existsSync(LOCK)) { res.writeHead(409); return res.end('检测到正在运行的监控实例，请先停止它。'); }
       const args = [path.join(HERE,'monitor.mjs'), ...(mode === 'crazy' ? ['-crz'] : mode === 'dry' ? ['--dry'] : [])];
       child = spawn(process.execPath, args, { cwd: HERE, stdio: 'ignore', windowsHide: true, env: process.env });
+      launchedPid = child.pid;
       child.on('exit', () => { child = null; });
       return sendJson(res, 202, { ok:true, pid:child.pid });
     } catch (e) { return sendJson(res, 400, { error:e.message }); }
   }
   if (req.method === 'POST' && req.url === '/api/stop') {
-    if (!child || child.exitCode !== null) { res.writeHead(409); return res.end('此仪表盘未启动监控进程；请在原终端停止它。'); }
-    child.kill('SIGINT'); res.writeHead(202); return res.end('已请求监控正常停止');
+    const pid = monitorPid();
+    if (!pid || !monitorRunning()) { res.writeHead(409); return res.end('没有检测到正在运行的监控进程。'); }
+    try {
+      await stopMonitorProcess(pid);
+      child = null;
+      const deadline = Date.now() + 3000;
+      while (isPidAlive(pid) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
+      if (!isPidAlive(pid)) clearStaleLock();
+      return sendJson(res, 202, { ok:true, pid, message:'已停止监控' });
+    } catch (e) { return sendJson(res, 500, { error:`停止监控失败：${e.message}` }); }
   }
   res.writeHead(404); res.end('Not found');
 });
